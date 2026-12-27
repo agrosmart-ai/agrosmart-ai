@@ -1,678 +1,191 @@
+"""Read-only ESP32 smart irrigation dashboard using the Blynk HTTPS API."""
 
-import streamlit as st
-import pandas as pd
-import joblib
-import matplotlib.pyplot as plt
-from sklearn.tree import plot_tree
+from datetime import datetime, timedelta, timezone
 import math
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
+import pandas as pd
+import requests
+import streamlit as st
 
 st.set_page_config(
-    page_title="AgroSmart AI",
+    page_title="AI Smart Irrigation",
     page_icon="🌱",
-    layout="wide"
+    layout="wide",
 )
 
-@st.cache_resource
-def load_model():
-    return joblib.load("irrigation_model.pkl")
+st.title("🌱 AI Smart Irrigation System")
+st.caption("ESP32 · Blynk Cloud · Sensor monitoring and AI forecast")
+st.caption("Read-only dashboard — irrigation control stays on the ESP32.")
 
-model = load_model()
+# Store credentials in Streamlit Cloud > App settings > Secrets.
+# Never place the actual device token in GitHub.
+try:
+    TOKEN = str(st.secrets["BLYNK_TOKEN"]).strip()
+    SERVER = str(st.secrets.get("BLYNK_SERVER", "https://blynk.cloud")).rstrip("/")
+except Exception:
+    st.error("Blynk credentials are missing. Add BLYNK_TOKEN in Streamlit Secrets.")
+    st.stop()
 
+if not TOKEN or not SERVER.startswith("https://"):
+    st.error("Check BLYNK_TOKEN and BLYNK_SERVER in Streamlit Secrets.")
+    st.stop()
 
-# ==========================================
-# FUTURISTIC DARK MODE DESIGN
-# ==========================================
+REFRESH_SECONDS = 15
+MY_TIME = timezone(timedelta(hours=8))
 
-st.html("""
-<style>
+# V0: moisture, V1: temperature, V2: humidity, V3: pump command
+# Optional future datastreams:
+# V4: 1h forecast, V5: 3h forecast, V6: 6h forecast
+# V7: irrigation recommendation (0/1), V8: forecast validity (0/1)
+# Keep V8 at 0 until the ESP32 actually computes a valid forecast.
 
-.stApp {
-    background: linear-gradient(
-        135deg, #020617, #0F172A, #10251F
-    );
-}
-
-h1 {
-    color: #4ADE80 !important;
-    text-shadow: 0 0 20px #22C55E55;
-}
-
-h2, h3 {
-    color: #E2E8F0 !important;
-}
-
-[data-testid="stMetric"] {
-    background: #1E293B;
-    padding: 20px;
-    border-radius: 18px;
-    border: 1px solid #334155;
-}
-
-[data-testid="stMetricValue"] {
-    color: #4ADE80;
-}
-
-.stButton > button {
-    background: linear-gradient(
-        90deg, #22C55E, #4ADE80
-    );
-    color: #052E16;
-    font-weight: bold;
-    border-radius: 14px;
-    border: none;
-    width: 100%;
-    min-height: 50px;
-    box-shadow: 0 0 18px #22C55E44;
-}
-
-.stButton > button:hover {
-    background: #86EFAC;
-    color: #052E16;
-    box-shadow: 0 0 25px #22C55E88;
-}
-
-.gauge-card {
-    background: linear-gradient(
-        145deg, #1E293B, #0F172A
-    );
-    border: 1px solid #334155;
-    border-radius: 22px;
-    padding: 16px 8px;
-    text-align: center;
-    margin-bottom: 15px;
-}
-
-.gauge-title {
-    color: #CBD5E1;
-    font-size: 16px;
-    font-weight: 600;
-}
-
-.gauge-subtitle {
-    color: #94A3B8;
-    font-size: 10px;
-    letter-spacing: 1px;
-    margin-top: 5px;
-}
-
-.gauge-progress {
-    animation: gaugeFill 0.8s ease-out;
-}
-
-@keyframes gaugeFill {
-    from {
-        stroke-dashoffset: 440;
-    }
-}
-
-.result-card {
-    background: #1E293B;
-    padding: 25px;
-    border-radius: 20px;
-    text-align: center;
-    margin-top: 15px;
-}
-
-</style>
-""")
-
-
-# ==========================================
-# CIRCULAR GAUGE FUNCTION
-# ==========================================
-
-def circular_gauge(
-    label,
-    value,
-    minimum,
-    maximum,
-    unit,
-    color,
-    subtitle
-):
-
-    percentage = (
-        (value - minimum) /
-        (maximum - minimum)
+def blynk_read(endpoint):
+    response = requests.get(
+        f"{SERVER}/external/api/{endpoint}",
+        params={"token": TOKEN},
+        timeout=8,
     )
+    response.raise_for_status()
+    return response.json()
 
-    percentage = max(
-        0, min(1, percentage)
+
+def number(data, pin, minimum=None, maximum=None):
+    """Return a valid numeric reading; leave missing or invalid values blank."""
+    raw = data.get(pin)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    if minimum is not None and value < minimum:
+        return None
+    if maximum is not None and value > maximum:
+        return None
+    return value
+
+
+def display_value(value, unit, digits=1):
+    return "—" if value is None else f"{value:.{digits}f}{unit}"
+
+
+def binary_status(value, on, off):
+    if value == 1:
+        return on
+    if value == 0:
+        return off
+    return "Unavailable"
+
+
+if "reading_history" not in st.session_state:
+    st.session_state.reading_history = []
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def dashboard():
+    try:
+        online = blynk_read("isHardwareConnected") is True
+        raw_data = blynk_read("getAll")
+        if not isinstance(raw_data, dict) or "error" in raw_data:
+            raise ValueError("Invalid data response")
+        data = {str(key).lower(): value for key, value in raw_data.items()}
+    except Exception:
+        # Do not print request errors: their URLs can contain the token.
+        st.error("Unable to read Blynk. Check the token, Blynk server and internet connection.")
+        return
+
+    fetched_at = datetime.now(MY_TIME)
+
+    if online:
+        st.success("ESP32 connected to Blynk")
+    else:
+        st.warning("ESP32 offline — the readings below are last stored values, not live readings.")
+
+    st.caption(
+        f"API retrieved: {fetched_at.strftime('%d %b %Y, %I:%M:%S %p')} (MYT) "
+        f"| Refresh every {REFRESH_SECONDS} seconds"
     )
+    st.caption("Blynk returns stored values; even an online ESP32 may have stale sensor values. Retrieval time is not the original measurement timestamp.")
 
-    radius = 70
+    soil = number(data, "v0", 0, 100)
+    temperature = number(data, "v1")
+    humidity = number(data, "v2", 0, 100)
+    pump = number(data, "v3")
 
-    circumference = (
-        2 * math.pi * radius
-    )
+    st.subheader("Latest Blynk sensor values" if online else "Last stored sensor data")
 
-    offset = circumference * (
-        1 - percentage
-    )
+    c1, c2 = st.columns(2)
+    c1.metric("Soil Moisture", display_value(soil, "%"))
+    c2.metric("Temperature", display_value(temperature, " °C"))
 
-    html = f"""
-    <div class="gauge-card">
+    c3, c4 = st.columns(2)
+    c3.metric("Air Humidity", display_value(humidity, "%"))
+    c4.metric("Pump Command", binary_status(pump, "ON", "OFF"))
 
-        <svg
-            viewBox="0 0 180 180"
-            width="100%"
-            style="max-width:220px;"
-            xmlns="http://www.w3.org/2000/svg"
-        >
+    if soil is None or temperature is None or humidity is None:
+        st.info("One or more sensor datastreams are missing or invalid.")
 
-            <circle
-                cx="90"
-                cy="90"
-                r="{radius}"
-                fill="none"
-                stroke="#334155"
-                stroke-width="12"
-            />
+    st.divider()
+    st.subheader("AI soil moisture forecast")
 
-            <circle
-                class="gauge-progress"
-                cx="90"
-                cy="90"
-                r="{radius}"
-                fill="none"
-                stroke="{color}"
-                stroke-width="12"
-                stroke-linecap="round"
-                stroke-dasharray="{circumference}"
-                stroke-dashoffset="{offset}"
-                transform="rotate(-90 90 90)"
-                style="filter:drop-shadow(
-                    0 0 6px {color}
-                );"
-            />
+    # Do not create estimated/dummy predictions or treat unset defaults as AI output.
+    ready = online and number(data, "v8") == 1
+    predictions = [
+        number(data, "v4", 0, 100) if ready else None,
+        number(data, "v5", 0, 100) if ready else None,
+        number(data, "v6", 0, 100) if ready else None,
+    ]
 
-            <text
-                x="90"
-                y="96"
-                text-anchor="middle"
-                fill="{color}"
-                font-size="32"
-                font-weight="bold"
-            >{value}{unit}</text>
+    cols = st.columns(3)
+    for col, label, value in zip(cols, ["1 Hour", "3 Hours", "6 Hours"], predictions):
+        col.metric(label, display_value(value, "%"))
 
-            <text
-                x="90"
-                y="117"
-                text-anchor="middle"
-                fill="#94A3B8"
-                font-size="10"
-            >{subtitle}</text>
-
-        </svg>
-
-        <div class="gauge-title">
-            {label}
-        </div>
-
-        <div class="gauge-subtitle">
-            ENVIRONMENTAL INPUT
-        </div>
-
-    </div>
-    """
-
-    st.html(html)
-
-
-# ==========================================
-# DASHBOARD HEADER
-# ==========================================
-
-st.title("🌱 AgroSmart AI")
-
-st.subheader(
-    "Intelligent Irrigation & Decision Support System"
-)
-
-st.caption(
-    "ESP32 | IoT | Decision Tree Machine Learning"
-)
-
-st.divider()
-
-a, b, c = st.columns(3)
-
-a.metric(
-    "AI Model",
-    "Decision Tree"
-)
-
-b.metric(
-    "Input Features",
-    "3"
-)
-
-c.metric(
-    "Model Status",
-    "Ready"
-)
-
-tab1, tab2 = st.tabs([
-    "🧠 AI Prediction",
-    "🌳 Model Analysis"
-])
-
-
-# ==========================================
-# AI PREDICTION TAB
-# ==========================================
-
-with tab1:
-
-    st.header("Environmental Input")
-
-    st.info(
-        "Simulation Mode — Manual sensor inputs"
-    )
-
-    col1, col2, col3 = st.columns(3)
-
-    # SOIL MOISTURE
-
-    with col1:
-
-        gauge1 = st.container()
-
-        soil = st.slider(
-            "💧 Soil Moisture (%)",
-            0,
-            100,
-            40
+    if ready and any(value is not None for value in predictions):
+        recommendation = number(data, "v7")
+        st.metric(
+            "AI irrigation recommendation",
+            binary_status(recommendation, "IRRIGATION REQUIRED", "NOT REQUIRED"),
         )
+        st.caption("Forecast values are reported by the ESP32, not generated by the dashboard.")
+    else:
+        st.info("AI forecast unavailable. Waiting for a valid prediction from the ESP32.")
 
-        with gauge1:
+    st.divider()
+    st.subheader("Soil moisture monitoring")
 
-            circular_gauge(
-                "Soil Moisture",
-                soil,
-                0,
-                100,
-                "%",
-                "#4ADE80",
-                "SOIL MOISTURE"
-            )
+    # The history records queries while this Streamlit browser session is open.
+    # It is not historical sensor data downloaded from Blynk.
+    if online and soil is not None:
+        now = fetched_at.replace(microsecond=0)
+        history = st.session_state.reading_history
+        if not history or (now - history[-1]["Retrieved at (MYT)"]).total_seconds() >= REFRESH_SECONDS - 1:
+            history.append({
+                "Retrieved at (MYT)": now,
+                "Soil Moisture (%)": soil,
+                "Temperature (°C)": temperature,
+                "Humidity (%)": humidity,
+                "Pump command": binary_status(pump, "ON", "OFF"),
+            })
+        # Limit memory and downloads to the most recent 360 polls (~90 minutes).
+        st.session_state.reading_history = history[-360:]
 
-    # TEMPERATURE
-
-    with col2:
-
-        gauge2 = st.container()
-
-        temp = st.slider(
-            "🌡️ Temperature (°C)",
-            15,
-            45,
-            35
+    history = st.session_state.reading_history
+    if history:
+        df = pd.DataFrame(history)
+        graph = df.set_index("Retrieved at (MYT)")[["Soil Moisture (%)"]]
+        st.line_chart(graph)
+        st.caption("Graph shows Blynk values retrieved during this browser session; repeated values are possible.")
+        st.download_button(
+            "Download session data (CSV)",
+            df.to_csv(index=False).encode("utf-8"),
+            file_name="irrigation_dashboard_session.csv",
+            mime="text/csv",
+            key="download_session_data",
         )
+    else:
+        st.info("Waiting for an online ESP32 and valid moisture reading.")
 
-        with gauge2:
 
-            circular_gauge(
-                "Temperature",
-                temp,
-                15,
-                45,
-                "°C",
-                "#FBBF24",
-                "TEMPERATURE"
-            )
-
-    # HUMIDITY
-
-    with col3:
-
-        gauge3 = st.container()
-
-        humidity = st.slider(
-            "☁️ Humidity (%)",
-            0,
-            100,
-            60
-        )
-
-        with gauge3:
-
-            circular_gauge(
-                "Humidity",
-                humidity,
-                0,
-                100,
-                "%",
-                "#38BDF8",
-                "HUMIDITY"
-            )
-
-    # CREATE MODEL INPUT
-
-    sample = pd.DataFrame(
-        [[soil, temp, humidity]],
-        columns=[
-            "Soil_Moisture",
-            "Temperature",
-            "Humidity"
-        ]
-    )
-
-    # AI PREDICTION
-
-    if st.button("🧠 Run AI Prediction"):
-
-        prediction = model.predict(
-            sample
-        )[0]
-
-        st.divider()
-
-        st.header(
-            "AI Prediction Result"
-        )
-
-        if prediction == 1:
-
-            status = "PUMP ON"
-            message = "IRRIGATION REQUIRED"
-            color = "#4ADE80"
-            symbol = "💧"
-
-        else:
-
-            status = "PUMP OFF"
-            message = "IRRIGATION NOT REQUIRED"
-            color = "#F87171"
-            symbol = "🌱"
-
-        st.html(f"""
-        <div class="result-card"
-            style="
-                border:1px solid {color};
-                box-shadow:0 0 20px {color}33;
-            "
-        >
-
-            <div style="font-size:35px;">
-                {symbol}
-            </div>
-
-            <div style="
-                color:{color};
-                font-size:38px;
-                font-weight:bold;
-                text-shadow:0 0 15px {color}55;
-            ">
-                {status}
-            </div>
-
-            <div style="
-                color:#CBD5E1;
-                font-size:16px;
-                letter-spacing:2px;
-            ">
-                {message}
-            </div>
-
-            <p style="color:#94A3B8;">
-                Recommended Pump Status
-            </p>
-
-        </div>
-        """)
-
-        # EXPLAINABLE AI
-
-        st.subheader(
-            "Explainable AI — Decision Path"
-        )
-
-        tree = model.tree_
-
-        path = model.decision_path(
-            sample
-        )
-
-        leaf = model.apply(
-            sample
-        )[0]
-
-        for node in path.indices:
-
-            if node == leaf:
-                continue
-
-            feature = tree.feature[node]
-
-            threshold = tree.threshold[node]
-
-            value = sample.iloc[0, feature]
-
-            name = sample.columns[feature]
-
-            operator = (
-                "<="
-                if value <= threshold
-                else ">"
-            )
-
-            st.write(
-                f"Node {node}: {name} = {value} "
-                f"{operator} {threshold:.2f}"
-            )
-
-        st.write(
-            f"Final prediction class: {prediction}"
-        )
-
-        st.caption(
-            "Prediction generated by the trained "
-            "Decision Tree model."
-        )
-
-    st.warning(
-        "Simulation only. This application does not "
-        "control the physical water pump."
-    )
-
-
-# ==========================================
-# MODEL ANALYSIS TAB
-# ==========================================
-
-with tab2:
-
-    st.header(
-        "Decision Tree Visualization"
-    )
-
-    fig, ax = plt.subplots(
-        figsize=(16, 8)
-    )
-
-    fig.patch.set_facecolor(
-        "#0F172A"
-    )
-
-    ax.set_facecolor(
-        "#0F172A"
-    )
-
-    artists = plot_tree(
-        model,
-        feature_names=[
-            "Soil Moisture",
-            "Temperature",
-            "Humidity"
-        ],
-        class_names=[
-            "Pump OFF",
-            "Pump ON"
-        ],
-        filled=True,
-        rounded=True,
-        fontsize=10,
-        ax=ax
-    )
-
-    for artist in artists:
-
-        artist.set_color(
-            "#0F172A"
-        )
-
-        patch = artist.get_bbox_patch()
-
-        if patch is not None:
-
-            patch.set_edgecolor(
-                "#4ADE80"
-            )
-
-            patch.set_linewidth(
-                1.5
-            )
-
-        arrow = getattr(
-            artist,
-            "arrow_patch",
-            None
-        )
-
-        if arrow is not None:
-
-            arrow.set_color(
-                "#94A3B8"
-            )
-
-    fig.tight_layout()
-
-    st.pyplot(fig)
-
-    plt.close(fig)
-
-    # FEATURE IMPORTANCE
-
-    st.subheader(
-        "AI Feature Importance"
-    )
-
-    importance = pd.DataFrame({
-        "Feature": [
-            "Soil Moisture",
-            "Temperature",
-            "Humidity"
-        ],
-        "Importance":
-            model.feature_importances_
-    })
-
-    fig2, ax2 = plt.subplots(
-        figsize=(9, 4)
-    )
-
-    fig2.patch.set_facecolor(
-        "#0F172A"
-    )
-
-    ax2.set_facecolor(
-        "#0F172A"
-    )
-
-    ax2.barh(
-        importance["Feature"],
-        importance["Importance"],
-        color=[
-            "#4ADE80",
-            "#FBBF24",
-            "#38BDF8"
-        ]
-    )
-
-    ax2.set_xlim(
-        0, 1.12
-    )
-
-    ax2.set_xlabel(
-        "Feature Importance",
-        color="#CBD5E1"
-    )
-
-    ax2.tick_params(
-        colors="#CBD5E1"
-    )
-
-    ax2.invert_yaxis()
-
-    for spine in ax2.spines.values():
-
-        spine.set_visible(
-            False
-        )
-
-    for i, value in enumerate(
-        importance["Importance"]
-    ):
-
-        ax2.text(
-            value + 0.015,
-            i,
-            f"{value:.3f}",
-            color="#F1F5F9",
-            va="center"
-        )
-
-    fig2.tight_layout()
-
-    st.pyplot(fig2)
-
-    plt.close(fig2)
-
-    # MODEL INFORMATION
-
-    st.subheader(
-        "Model Information"
-    )
-
-    st.write(
-        "Algorithm: Decision Tree Classifier"
-    )
-
-    st.write(
-        "Dataset: 252 synthetic samples"
-    )
-
-    st.write(
-        "Training and testing split: 80:20"
-    )
-
-    st.write(
-        f"Tree depth: {model.get_depth()}"
-    )
-
-    st.write(
-        f"Number of leaves: {model.get_n_leaves()}"
-    )
-
-    st.info(
-        "The model was trained on synthetic data. "
-        "Real-world agricultural validation is required."
-    )
-
-
-# ==========================================
-# FOOTER
-# ==========================================
-
-st.divider()
-
-st.caption(
-    "AgroSmart AI | Final Year Project | "
-    "Artificial Intelligence & Internet of Things"
-)
-
+dashboard()
